@@ -67,6 +67,10 @@ ACCURACY_DECODER_CONFIG_FILENAME = "accuracy_decoder_config.json"
 # Models whose LM head defaults to bf16 (exact output); see ModelArgs.lm_head_dtype
 BF16_LM_HEAD_MODELS = {"prelude-base": "bf16"}
 
+# Models whose decode matmul groups default to the multi-core DRAM-sharded pipeline; see
+# ModelArgs.dram_sharded_multicore_groups
+DRAM_SHARDED_MULTICORE_MODELS = {"prelude-base": frozenset({"ff1_3", "ff2", "wqkv", "wo", "lm_head"})}
+
 # Repository root used to resolve bundled model parameter directories. Prefers
 # TT_METAL_RUNTIME_ROOT (the runtime-root convention set by tt-run / honored by
 # tt_metal/llrt/rtoptions.cpp), falling back to the traditional TT_METAL_HOME.
@@ -1459,6 +1463,7 @@ class ModelArgs:
                         num_workers_per_dram_bank=self.get_dram_sharded_matmul_num_workers(
                             TensorGroup.FF1_FF3, self.hidden_dim // self.cluster_shape[1]
                         ),
+                        group="ff1_3",
                     )
         elif mode == Mode.PREFILL:
             return self.matmul_config(
@@ -1533,6 +1538,7 @@ class ModelArgs:
                         n=self.dim,
                         num_cores=self.mlp2_core_grid.num_cores,
                         num_workers_per_dram_bank=self.get_dram_sharded_matmul_num_workers(TensorGroup.FF2, self.dim),
+                        group="ff2",
                     )
         elif mode == Mode.PREFILL:
             if self.use_minimal_prefill_matmul(seq_len):
@@ -1889,6 +1895,7 @@ class ModelArgs:
                     num_workers_per_dram_bank=self.get_dram_sharded_matmul_num_workers(
                         TensorGroup.WQKV, self.qkv_size // self.num_devices
                     ),
+                    group="wqkv",
                 )
         elif mode == Mode.PREFILL:
             self.MAX_QKV_MM_SEQ_LEN = 2048
@@ -2194,6 +2201,7 @@ class ModelArgs:
                     n=self.dim,
                     num_cores=self.n_heads // self.num_devices,
                     num_workers_per_dram_bank=self.get_dram_sharded_matmul_num_workers(TensorGroup.WO, self.dim),
+                    group="wo",
                 )
         elif mode == Mode.PREFILL:
             return None
@@ -2574,6 +2582,7 @@ class ModelArgs:
                 self.dim,
                 split_size,
                 self.lm_head_core_grid.num_cores,
+                group="lm_head",
             )
 
     @lru_cache(maxsize=None)
@@ -3232,6 +3241,15 @@ class ModelArgs:
     @property
     def base_model_name(self):
         return get_base_model_name(self.model_name)
+
+    @property
+    def dram_sharded_multicore_groups(self):
+        """Decode matmul groups (ff1_3, ff2, wqkv, wo, lm_head) that run the multi-core DRAM-sharded pipeline.
+        DRAM_SHARDED_MULTICORE_GROUPS (comma list, "none" for none) overrides the per-model default."""
+        env = os.getenv("DRAM_SHARDED_MULTICORE_GROUPS")
+        if env is not None:
+            return frozenset(g for g in env.split(",") if g and g != "none")
+        return DRAM_SHARDED_MULTICORE_MODELS.get(self.base_model_name, frozenset())
 
     @property
     def lm_head_dtype(self):
@@ -4052,6 +4070,7 @@ class ModelArgs:
         num_cores=None,
         fused_activation=None,
         num_workers_per_dram_bank: int = 1,
+        group: str | None = None,
     ):
         # in0_block_w must evenly divide k and be no larger than tile_size * num_cores
         if num_cores is None:
@@ -4074,7 +4093,10 @@ class ModelArgs:
         )
         if self.is_galaxy or self.prefetcher is not None:
             return program_config
-        return with_dram_sharded_cores_per_bank(program_config, m, k, n, num_cores)
+        # Models that opt their decode matmul groups into the multi-core pipeline (output-preserving
+        # up to fp32 accumulation order); other calls keep TT_DRAM_SHARDED_MULTICORE's global switch.
+        enabled = True if group in self.dram_sharded_multicore_groups else None
+        return with_dram_sharded_cores_per_bank(program_config, m, k, n, num_cores, enabled)
 
     def matmul_1d_ring_config(
         self,

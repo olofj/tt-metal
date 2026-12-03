@@ -51,10 +51,12 @@ def num_to_core_range_set(num_cores: int):
 DRAM_SHARDED_MULTICORE_ENV = "TT_DRAM_SHARDED_MULTICORE"
 
 
-def dram_sharded_decode_cores_per_bank(m: int, k: int, n: int, num_cores: int, fused_activation=None) -> int:
+def dram_sharded_decode_cores_per_bank(
+    m: int, k: int, n: int, num_cores: int, fused_activation=None, enabled: bool | None = None
+) -> int:
     """Cores per DRAM bank for a DRAM-sharded decode matmul, or 0 to leave the program config as built.
 
-    0 unless TT_DRAM_SHARDED_MULTICORE=1, the activation is one tile high and nothing is fused. num_cores is
+    0 unless enabled (None: TT_DRAM_SHARDED_MULTICORE=1), the activation is one tile high and nothing is fused. num_cores is
     the activation's shard count. The rule was fitted on the served decode shapes (per-shape sweeps in the
     PR that added the multi-core pipeline):
       Blackhole: about one core per 8 weight columns of a bank, between 2 and 4, so every core keeps its
@@ -66,7 +68,9 @@ def dram_sharded_decode_cores_per_bank(m: int, k: int, n: int, num_cores: int, f
     """
     import os
 
-    if os.environ.get(DRAM_SHARDED_MULTICORE_ENV, "0") in ("", "0"):
+    if enabled is None:
+        enabled = os.environ.get(DRAM_SHARDED_MULTICORE_ENV, "0") not in ("", "0")
+    if not enabled:
         return 0
     if math.ceil(m / TILE_SIZE) != 1 or fused_activation is not None:
         return 0
@@ -79,7 +83,9 @@ def dram_sharded_decode_cores_per_bank(m: int, k: int, n: int, num_cores: int, f
     return max(2, min(4, math.ceil(columns_per_bank / 8)))
 
 
-def with_dram_sharded_cores_per_bank(program_config, m: int, k: int, n: int, num_cores: int):
+def with_dram_sharded_cores_per_bank(
+    program_config, m: int, k: int, n: int, num_cores: int, enabled: bool | None = None
+):
     """program_config opted into the multi-core pipeline (use_multicore_pipeline) with num_workers_per_dram_bank
     from dram_sharded_decode_cores_per_bank (unchanged when 0).
 
@@ -87,7 +93,7 @@ def with_dram_sharded_cores_per_bank(program_config, m: int, k: int, n: int, num
     flag is what selects the pipeline. The multi-core variant streams the weight in blocks of in0_block_w K tiles and reads the activation
     from its shards directly, so the block width no longer has to fit the activation shard grid; 2 is the
     measured best on both architectures."""
-    cores = dram_sharded_decode_cores_per_bank(m, k, n, num_cores, program_config.fused_activation)
+    cores = dram_sharded_decode_cores_per_bank(m, k, n, num_cores, program_config.fused_activation, enabled)
     if cores:
         program_config.num_workers_per_dram_bank = cores
         program_config.use_multicore_pipeline = True
