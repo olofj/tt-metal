@@ -407,18 +407,31 @@ def initialize_vllm_text_transformer(
 
         model_args.append(model_args_i)
 
-    state_dict = model_args[0].load_state_dict()
+    # As create_tt_model: with a complete (warm) ttnn weight cache every weight comes from its .tensorbin, so
+    # skip the HF host load (for prelude-base it touched ~3.8 GB of the safetensors mmap plus ~1 GB anon).
+    # shortcut: MoE checkpoints keep the full load (load_state_dict sets their expert args); dense models only.
+    state_dict = None
+    if not model_args[0].dummy_weights and model_args[0].weight_cache_is_complete(dtype):
+        state_dict = model_args[0].placeholder_state_dict(dtype)
+        if any(".experts." in k for k in state_dict.keys()):
+            state_dict = None
+        else:
+            logger.info("Warm ttnn weight cache detected -- skipping HF state_dict load.")
+    if state_dict is None:
+        state_dict = model_args[0].load_state_dict()
 
     tt_model = []
     for i, submesh in enumerate(submesh_devices):
-        tt_model_i = Transformer(
-            args=model_args[i],
-            mesh_device=submesh,
-            dtype=dtype,
-            state_dict=state_dict,
-            weight_cache_path=model_args[i].weight_cache_path(dtype),
-            use_paged_kv_cache=True,
-        )
+        # A placeholder holds no weight data: as_tensor must raise on an unloadable cache file, not rebuild it.
+        with ttnn.as_tensor_cache_repair(not getattr(state_dict, "is_placeholder", False)):
+            tt_model_i = Transformer(
+                args=model_args[i],
+                mesh_device=submesh,
+                dtype=dtype,
+                state_dict=state_dict,
+                weight_cache_path=model_args[i].weight_cache_path(dtype),
+                use_paged_kv_cache=True,
+            )
         tt_model.append(tt_model_i)
 
     return tt_model, model_args
