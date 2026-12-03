@@ -2503,6 +2503,10 @@ class ModelArgs:
                 max_columns_per_device = LLAMA_VOCAB_SIZE // self.num_devices // (NUM_LM_HEAD_COLUMNS * 2)
             else:
                 max_columns_per_device = LLAMA_VOCAB_SIZE // NUM_LM_HEAD_COLUMNS
+        if self.lm_head_dtype == ttnn.bfloat16:
+            # bf16 weights and fp32 accumulation need more L1 per column: 16032 columns on a
+            # P100 overflow decode L1 by 2.2 KB (Prelude 9B). Take 7/8 of the BFP8 limit.
+            max_columns_per_device = max_columns_per_device * 7 // 8 // ttnn.TILE_SIZE * ttnn.TILE_SIZE
         if prefetcher is not None:
             return math.ceil(max_columns_per_device / (ttnn.TILE_SIZE * prefetcher.ring_size)) * (
                 ttnn.TILE_SIZE * prefetcher.ring_size
@@ -3503,6 +3507,10 @@ class ModelArgs:
         hidden_dim = getattr(self, "hidden_dim", None)
         if hidden_dim != getattr(self, "table_padded_hidden_dim", hidden_dim):
             variant["hidden_dim"] = int(hidden_dim)
+        # lm_head.py names its splits by count and width, under weight_cache_path(lm_head_dtype). Both
+        # move with lm_head_dtype; without this a warm build after a change writes placeholder splits.
+        if self.lm_head_dtype is not None:
+            variant["lm_head"] = [str(self.lm_head_dtype), int(getattr(self, "max_columns_per_device_lm_head", 0))]
         return variant
 
     def _weight_cache_identity(self, components=None):
