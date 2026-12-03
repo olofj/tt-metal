@@ -17,6 +17,7 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.common.sampling.tt_sampling import TTSampling
 from models.common.tensor_utils import with_dram_sharded_cores_per_bank
 from models.common.utility_functions import hf_cache_to_legacy, is_blackhole, is_wormhole_b0, nearest_32
 from models.common.weight_cache import WEIGHT_CACHE_FORMAT_VERSION as _WC_FORMAT_VERSION
@@ -3024,6 +3025,14 @@ class ModelArgs:
             self.padded_vocab_size = math.ceil(self.vocab_size / tile_size) * tile_size
         else:
             self.padded_vocab_size = compute_padded_vocab_size(self.vocab_size, self.num_devices)
+            if self.num_devices == 1:
+                # On-device sampling cuts one device's row into power-of-two, tile-aligned chunks and
+                # falls back to host sampling when no such cut exists (e.g. 262176 / 8 = 32772). Pad
+                # until it does; sampling masks the padded tail.
+                unpadded = self.padded_vocab_size
+                while TTSampling.num_single_device_vocab_splits(self.padded_vocab_size) is None:
+                    self.padded_vocab_size += tile_size
+                self.vocab_padded_for_sampling = self.padded_vocab_size != unpadded
         self.head_dim = text_config.get("head_dim", self.dim // self.n_heads) or self.dim // self.n_heads
 
         # GQA models whose KV heads do not split across the tensor-parallel width get padded heads:
@@ -3509,6 +3518,9 @@ class ModelArgs:
             variant["hidden_dim"] = int(hidden_dim)
         # lm_head.py names its splits by count and width, under weight_cache_path(lm_head_dtype). Both
         # move with lm_head_dtype; without this a warm build after a change writes placeholder splits.
+        # The LM head pads its weights to padded_vocab_size, so the last split's width (in its filename) moves with it.
+        if getattr(self, "vocab_padded_for_sampling", False):
+            variant["padded_vocab"] = int(self.padded_vocab_size)
         if self.lm_head_dtype is not None:
             variant["lm_head"] = [str(self.lm_head_dtype), int(getattr(self, "max_columns_per_device_lm_head", 0))]
         return variant
