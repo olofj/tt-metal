@@ -2,6 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import os
 from types import SimpleNamespace
 from typing import List, Mapping, Union
 
@@ -35,7 +36,7 @@ from models.common.llama_models import create_vision_mask
 from models.common.utility_functions import is_wormhole_b0, nearest_32
 from models.ttt_compat.tt.generator import Generator, create_submeshes
 from models.ttt_compat.tt.model import Transformer
-from models.ttt_compat.tt.model_config import DecodersPrecision, ModelArgs, TensorGroup
+from models.ttt_compat.tt.model_config import DecodersPrecision, ModelArgs, TensorGroup, parse_decoder_json
 
 
 def _canonical_shared_kv_shapes(per_layer_specs) -> dict:
@@ -107,6 +108,8 @@ def allocate_vllm_kv_cache_per_layer(per_layer_specs, dp_model: List[Transformer
                 kv_cache_dtype = None
             # Set default to bfloat8_b when no optimizations are configured
             kv_cache_dtype = ttnn.bfloat8_b if kv_cache_dtype is None else kv_cache_dtype
+            if layer_num == 0:
+                logger.info(f"KV cache dtype {kv_cache_dtype}, shape {kv_cache_shape} per layer (submesh {mesh_idx+1})")
             kv_tt_i = [
                 ttnn.as_tensor(
                     cache_kv,
@@ -811,6 +814,10 @@ class QwenForCausalLM(Generator):
             and is_wormhole
         ):
             return 65_536
+        # prelude-base (9B, bf16 KV) on one Blackhole: the default 131,072-token pool does not fit next to
+        # the bf16 weights (~72K tokens free), so size the pool to what was asked for.
+        if "prelude-base" in model_name and devices_per_dp_cache == 1 and not is_wormhole:
+            return kwargs["max_model_len"] * kwargs["max_num_seqs"]
         return super().get_max_tokens_all_users(
             model_name=model_name,
             num_devices=num_devices,
@@ -820,6 +827,17 @@ class QwenForCausalLM(Generator):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+
+    # vLLM's model registry checks for these to call the class a text-generation model;
+    # the TT worker uses prefill_forward / decode_forward instead.
+    def embed_input_ids(self, input_ids):
+        raise NotImplementedError("TT serving uses prefill_forward / decode_forward")
+
+    def forward(self, input_ids, positions, **kwargs):
+        raise NotImplementedError("TT serving uses prefill_forward / decode_forward")
+
+    def compute_logits(self, hidden_states, **kwargs):
+        raise NotImplementedError("TT serving uses prefill_forward / decode_forward")
 
     @classmethod
     def initialize_vllm_model(
@@ -832,6 +850,19 @@ class QwenForCausalLM(Generator):
         tt_data_parallel=1,
         optimizations: str = "performance",
     ):
+        if optimizations is None and "prelude-base" in hf_config._name_or_path:
+            optimizations = "accuracy"  # its exact (all-bf16) row, model_params/prelude-base
+        precision = (
+            DecodersPrecision.from_string(optimizations) if optimizations is not None else DecodersPrecision.performance
+        )
+        # TT_DECODER_CONFIG_FILE: a per-decoder precision JSON (model_params/<model>/*_decoder_config.json), as
+        # the demos' --decoder_config_file; it replaces the optimizations setting.
+        decoder_config_file = os.getenv("TT_DECODER_CONFIG_FILE")
+        if decoder_config_file:
+            logger.info(f"Decoder precision from TT_DECODER_CONFIG_FILE={decoder_config_file}")
+            precision = lambda *_: parse_decoder_json(decoder_config_file)
+        else:
+            logger.info(f"Decoder precision: optimizations={optimizations}")
         tt_model, model_args = initialize_vllm_text_transformer(
             hf_config,
             tt_data_parallel,
@@ -840,11 +871,7 @@ class QwenForCausalLM(Generator):
             max_seq_len=max_seq_len,
             n_layers=n_layers,
             dtype=ttnn.bfloat8_b,
-            optimizations=(
-                DecodersPrecision.from_string(optimizations)
-                if optimizations is not None
-                else DecodersPrecision.performance
-            ),
+            optimizations=precision,
         )
         return cls(tt_model, model_args, mesh_device)
 
@@ -859,7 +886,9 @@ class QwenForCausalLM(Generator):
         return super().decode_forward(*args, **kwargs)
 
     def allocate_kv_cache(self, *args, **kwargs):
-        return allocate_vllm_kv_cache(*args, **kwargs, dp_model=self.model, tt_cache_path=self.cache_path)
+        # prelude-base's 64K bf16 pool is ~9.6 GB of zeros: build it on the card, do not write it to the cache dir
+        path = None if "prelude-base" in self.model_args[0].model_name else self.cache_path
+        return allocate_vllm_kv_cache(*args, **kwargs, dp_model=self.model, tt_cache_path=path)
 
 
 class CohereForCausalLM(Generator):
