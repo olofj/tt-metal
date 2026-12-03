@@ -1470,8 +1470,14 @@ class ModelArgs:
                 # still divide K=4096 and halve the input CB staging vs. 8.
                 # Validated at 512/1024/2048 tokens (MLP PCC > 0.9996); this is
                 # a measured fit, not an assertion that 4 is throughput-optimal.
+                # bf16 weights double the in1 CB (in0_block_w x per_core_N tiles, double-buffered) and
+                # fp32 accumulation adds an fp32 output buffer: on a 7-column P100 grid K block 8 needs
+                # 2.66 MB of L1 at 512 tokens (Prelude 9B, FFN 12288). K block 2 fits.
                 in0_block_w=(
-                    4
+                    2
+                    if self.decoders_optimizations.get_tensor_dtype(decoder_id=0, tensor=TensorGroup.FF1_FF3)
+                    == ttnn.bfloat16
+                    else 4
                     if (
                         (self.device_name == "N150" and self.base_model_name in ("Llama-3.1-8B", "Llama-Krikri-8B"))
                         or (self.device_name == "P100" and self.base_model_name == "Llama-3.1-8B")
