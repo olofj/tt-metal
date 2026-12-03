@@ -164,10 +164,12 @@ class LMHead(LightweightModule):
                         )
                     )
 
+        # A bf16 LM head is the exact-output path: full-fidelity products, fp32 accumulation
+        exact = dtype == ttnn.bfloat16
         self.compute_kernel_config = ttnn.WormholeComputeKernelConfig(
-            math_fidelity=ttnn.MathFidelity.HiFi2,
+            math_fidelity=ttnn.MathFidelity.HiFi4 if exact else ttnn.MathFidelity.HiFi2,
             math_approx_mode=False,
-            fp32_dest_acc_en=False,
+            fp32_dest_acc_en=exact,
             packer_l1_acc=True,
         )
 
@@ -262,7 +264,7 @@ class LMHead(LightweightModule):
                 memory_config=(
                     ttnn.DRAM_MEMORY_CONFIG if self.use_galaxy_no_prefetch else self.lm_head_output_memory_config
                 ),
-                dtype=self.args.lm_head_dtype if hasattr(self.args, "lm_head_dtype") else ttnn.bfloat8_b,
+                dtype=getattr(self.args, "lm_head_dtype", None) or ttnn.bfloat8_b,
                 sub_device_id=self.prefetcher.worker_sub_device_id if use_prefetcher else None,
             )
             output = ttnn.to_memory_config(

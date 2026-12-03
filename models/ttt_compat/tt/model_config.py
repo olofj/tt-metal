@@ -63,6 +63,9 @@ _HF_LAYER_KEY_RE = re.compile(r"^model\.layers\.(\d+)\.")
 PERFORMANCE_DECODER_CONFIG_FILENAME = "performance_decoder_config.json"
 ACCURACY_DECODER_CONFIG_FILENAME = "accuracy_decoder_config.json"
 
+# Models whose LM head defaults to bf16 (exact output); see ModelArgs.lm_head_dtype
+BF16_LM_HEAD_MODELS = {"prelude-base": "bf16"}
+
 # Repository root used to resolve bundled model parameter directories. Prefers
 # TT_METAL_RUNTIME_ROOT (the runtime-root convention set by tt-run / honored by
 # tt_metal/llrt/rtoptions.cpp), falling back to the traditional TT_METAL_HOME.
@@ -3210,6 +3213,13 @@ class ModelArgs:
     @property
     def base_model_name(self):
         return get_base_model_name(self.model_name)
+
+    @property
+    def lm_head_dtype(self):
+        """LM head weight and logits dtype. None keeps the old behaviour: weights in the
+        model-wide dtype, BFP8 logits. LM_HEAD_DTYPE=bf16|bfp8 overrides the per-model default."""
+        name = os.getenv("LM_HEAD_DTYPE") or BF16_LM_HEAD_MODELS.get(self.base_model_name)
+        return {None: None, "bf16": ttnn.bfloat16, "bfp8": ttnn.bfloat8_b}[name]
 
     @property
     def vision_chunk_ntok(self):

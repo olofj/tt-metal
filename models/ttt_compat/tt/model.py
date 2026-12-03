@@ -256,14 +256,19 @@ class Transformer(LightweightModule):
             )
         )  # close the final_norm_builder_resolved conditional-expression paren
 
+        lm_head_dtype = getattr(args, "lm_head_dtype", None) or dtype
         self.lm_head = ActualLMHeadCls(
             args=args,
             mesh_device=mesh_device,
             tt_ccl=self.tt_ccl,
-            dtype=dtype,
+            dtype=lm_head_dtype,
             state_dict=state_dict,
             state_dict_prefix=state_dict_prefix,
-            weight_cache_path=weight_cache_path,
+            weight_cache_path=(
+                weight_cache_path
+                if lm_head_dtype == dtype or weight_cache_path is None
+                else args.weight_cache_path(lm_head_dtype)
+            ),
             max_columns_per_device=self.args.max_columns_per_device_lm_head,
             prefetcher=prefetcher,
         )
