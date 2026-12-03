@@ -1079,6 +1079,12 @@ class Transformer(LightweightModule):
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             sub_core_grids=self.prefetcher.all_worker_cores_range_set if self.prefetcher is not None else None,
         )
+        # Rows past max_batch_size are tile padding: drop them before the host reads the logits.
+        rows = self.args.max_batch_size
+        if rows < tt_logits.shape[-2]:
+            tt_logits = ttnn.slice(
+                tt_logits, (0, 0, 0, 0), (1, 1, rows, tt_logits.shape[-1]), memory_config=ttnn.DRAM_MEMORY_CONFIG
+            )
 
         return tt_logits, None
 
