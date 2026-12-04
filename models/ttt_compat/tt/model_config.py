@@ -77,6 +77,11 @@ TIGHT_PREFILL_PAD_MODELS = {"prelude-base"}
 # ModelArgs.get_attn_sdpa_decode_program_config
 SDPA_DECODE_ROW_MAJOR_MODELS = {"prelude-base"}
 
+# Models whose prefill SDPA keeps fp32 accumulation on the streaming kernel (SDPAProgramConfig.fp32_dest_streaming:
+# fp32 scores, running max and sum and output accumulator, exact exp); SDPA_PREFILL_FP32_STREAMING=0 turns it off
+# (the legacy fp32 kernel). See ModelArgs.get_attn_sdpa_prefill_program_config
+SDPA_PREFILL_FP32_STREAMING_MODELS = {"prelude-base"}
+
 # Models whose decode matmul groups default to the multi-core DRAM-sharded pipeline; see
 # ModelArgs.dram_sharded_multicore_groups
 DRAM_SHARDED_MULTICORE_MODELS = {"prelude-base": frozenset({"ff1_3", "ff2", "wqkv", "wo", "lm_head"})}
@@ -1773,6 +1778,9 @@ class ModelArgs:
             exp_approx_mode=False,
             q_chunk_size=q_chunk,
             k_chunk_size=k_chunk,
+            # With fp32 dest accumulation only (the exact configs); the op ignores it otherwise.
+            fp32_dest_streaming=self.base_model_name in SDPA_PREFILL_FP32_STREAMING_MODELS
+            and os.getenv("SDPA_PREFILL_FP32_STREAMING") != "0",
         )
 
     @lru_cache(maxsize=None)
