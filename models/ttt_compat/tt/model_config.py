@@ -72,7 +72,8 @@ BF16_LM_HEAD_MODELS = {"prelude-base": "bf16"}
 # ModelArgs.get_padded_prefill_len
 TIGHT_PREFILL_PAD_MODELS = {"prelude-base"}
 
-# Models whose batch-1 SDPA decode runs its 64 cores row-major over the whole grid; see
+# Models whose batch-1 SDPA decode runs its 64 cores column-major over the whole grid with K and V read on
+# both NoCs; see
 # ModelArgs.get_attn_sdpa_decode_program_config
 SDPA_DECODE_ROW_MAJOR_MODELS = {"prelude-base"}
 
@@ -1823,14 +1824,16 @@ class ModelArgs:
             )
         if self.base_model_name in SDPA_DECODE_ROW_MAJOR_MODELS and grid is not None and self.max_batch_size == 1:
             # Same 64 cores and the same cores per KV head as the (8, 8) default, so the same reduction and
-            # bit-identical output, but placed row-major over the whole worker grid. Prelude 9B exact on a
-            # P100: decode 57.7 -> 56.1 ms at 32K and 72.6 -> 69.6 ms at 64K, the same at 4K.
+            # bit-identical output, but spread over the whole worker grid.
+            # K and V read over both NoCs (split_kv_reads), with the cores column-major, reaches ~430 GB/s on
+            # the KV reads (read-only bench); row-major on one NoC ~355. Moves data only: bit-identical.
             return ttnn.SDPAProgramConfig(
                 compute_with_storage_grid_size=(8, 8),
-                sub_core_grids=ttnn.num_cores_to_corerangeset(64, grid, row_wise=True),
+                sub_core_grids=ttnn.num_cores_to_corerangeset(64, grid, row_wise=False),
                 exp_approx_mode=False,
                 q_chunk_size=q_chunk,
                 k_chunk_size=k_chunk,
+                split_kv_reads=True,
             )
         return ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=(8, 8),
