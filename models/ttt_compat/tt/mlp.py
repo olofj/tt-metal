@@ -323,7 +323,7 @@ class MLP(LightweightModule):
             memory_config=w1_out.memory_config(),
         )
 
-        if mode == Mode.DECODE and not TG and self.prefetcher is None:
+        if mode == Mode.DECODE and not TG and self.prefetcher is None and not self.args.decode_direct_layouts:
             # w2 may use a different core grid, this is a no-op if they already match
             w2_in = ttnn.to_memory_config(w2_in, self.args.get_mlp_binary_mult_mem_config(mode))
 
