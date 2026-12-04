@@ -33,6 +33,7 @@ from models.ttt_compat.tt.common import (
     encode_prompt_hf,
     get_base_model_name,
     get_out_subblock_w,
+    get_padded_prefill_len,
     get_rope_local_base_freq,
     get_rope_scaling,
     get_rope_theta,
@@ -66,6 +67,10 @@ ACCURACY_DECODER_CONFIG_FILENAME = "accuracy_decoder_config.json"
 
 # Models whose LM head defaults to bf16 (exact output); see ModelArgs.lm_head_dtype
 BF16_LM_HEAD_MODELS = {"prelude-base": "bf16"}
+
+# Models whose prefill pads to a multiple of 2048 tokens rather than a power of two; see
+# ModelArgs.get_padded_prefill_len
+TIGHT_PREFILL_PAD_MODELS = {"prelude-base"}
 
 # Models whose decode matmul groups default to the multi-core DRAM-sharded pipeline; see
 # ModelArgs.dram_sharded_multicore_groups
@@ -3241,6 +3246,18 @@ class ModelArgs:
     @property
     def base_model_name(self):
         return get_base_model_name(self.model_name)
+
+    def get_padded_prefill_len(self, seq_len):
+        """Prefill bucket for seq_len new tokens (generator._padded_prefill_len hook).
+
+        Models in TIGHT_PREFILL_PAD_MODELS pad a prompt that fits one prefill chunk (2048 <
+        seq_len <= max_prefill_chunk_size) to the next multiple of 2048 instead of the next power of
+        two: a 4,159-token prompt runs as 6,144 tokens, not 8,192. Longer prompts keep the power-of-two
+        bucket: its trailing all-padding chunks are skipped already, so tighter padding saves nothing
+        there and would move chunk boundaries."""
+        if self.base_model_name in TIGHT_PREFILL_PAD_MODELS and 2048 < seq_len <= self.max_prefill_chunk_size:
+            return -(-seq_len // 2048) * 2048
+        return get_padded_prefill_len(seq_len)
 
     @property
     def dram_sharded_multicore_groups(self):
