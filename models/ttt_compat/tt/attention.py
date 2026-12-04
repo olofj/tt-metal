@@ -311,10 +311,11 @@ class Attention(LightweightModule):
             cache_file_name=cache_name("wqkv_sharded_2d"),
         )
 
-        def norm_reshard(x, norm, mode, norm_config):
-            """Hack until RMSNorm supports height-sharded output config"""
+        def norm_reshard(x, norm, mode, norm_config, out_mem_cfg=None):
+            """Hack until RMSNorm supports height-sharded output config. Decode output goes back to x's
+            memory config, or to out_mem_cfg when given."""
             if mode == Mode.DECODE:
-                mem_cfg = x.memory_config()
+                mem_cfg = out_mem_cfg or x.memory_config()
                 x = ttnn.to_memory_config(x, ttnn.L1_MEMORY_CONFIG, dtype=x.dtype)
             x = norm(x, mode, norm_config=norm_config)
             if mode == Mode.DECODE:
@@ -339,9 +340,11 @@ class Attention(LightweightModule):
                 tt_ccl=self.tt_ccl,
             )
             fn_q_norm = self._q_norm_module
-            self.q_norm = lambda x, mode, norm_config: norm_reshard(x, fn_q_norm, mode, norm_config)
+            self.q_norm = lambda x, mode, norm_config, out_mem_cfg=None: norm_reshard(
+                x, fn_q_norm, mode, norm_config, out_mem_cfg
+            )
         else:
-            self.q_norm = lambda x, mode, norm_config: x
+            self.q_norm = lambda x, mode, norm_config, out_mem_cfg=None: x
 
         if f"{k_norm_str}.weight" in state_dict:
             self._k_norm_module = RMSNorm(
@@ -358,9 +361,11 @@ class Attention(LightweightModule):
                 tt_ccl=self.tt_ccl,
             )
             fn_k_norm = self._k_norm_module
-            self.k_norm = lambda x, mode, norm_config: norm_reshard(x, fn_k_norm, mode, norm_config)
+            self.k_norm = lambda x, mode, norm_config, out_mem_cfg=None: norm_reshard(
+                x, fn_k_norm, mode, norm_config, out_mem_cfg
+            )
         else:
-            self.k_norm = lambda x, mode, norm_config: x
+            self.k_norm = lambda x, mode, norm_config, out_mem_cfg=None: x
 
         # For ring topology we can use all gather matmul for wo
         self.use_fused_all_gather_matmul = self.args.use_fused_all_gather_matmul
@@ -721,6 +726,34 @@ class Attention(LightweightModule):
         if k_norm is not None:
             self._update_qk_norm("k_norm", k_norm)
 
+    def qk_fused_memory_configs(self, q_tensor: ttnn.Tensor, k_tensor: ttnn.Tensor):
+        """The (q, k) memory configs to_qk_fused_memory_config converts to."""
+        n_q_heads = q_tensor.shape[2]
+        n_kv_heads = k_tensor.shape[2]
+        q_batch = q_tensor.shape[1]
+        k_batch = k_tensor.shape[1]
+        assert q_batch == k_batch
+
+        q_range, k_range = qk_fused_core_ranges(q_batch)
+        q_core_grid = ttnn.CoreRangeSet({q_range})
+        k_core_grid = ttnn.CoreRangeSet({k_range})
+
+        q_mem_config = ttnn.create_sharded_memory_config(
+            shape=(nearest_32(n_q_heads), self.head_dim),
+            core_grid=q_core_grid,
+            strategy=ttnn.ShardStrategy.HEIGHT,
+            orientation=ttnn.ShardOrientation.ROW_MAJOR,
+            use_height_and_width_as_shard_shape=True,
+        )
+        k_mem_config = ttnn.create_sharded_memory_config(
+            shape=(nearest_32(n_kv_heads), self.head_dim),
+            core_grid=k_core_grid,
+            strategy=ttnn.ShardStrategy.HEIGHT,
+            orientation=ttnn.ShardOrientation.ROW_MAJOR,
+            use_height_and_width_as_shard_shape=True,
+        )
+        return q_mem_config, k_mem_config
+
     def to_qk_fused_memory_config(self, q_tensor: ttnn.Tensor, k_tensor: ttnn.Tensor):
         """
         Convert Q and K tensors to height-sharded memory layouts suitable for
@@ -751,30 +784,7 @@ class Attention(LightweightModule):
             Tuple[ttnn.Tensor, ttnn.Tensor]:
                 (q_tensor, k_tensor) converted to sharded memory configurations.
         """
-        n_q_heads = q_tensor.shape[2]
-        n_kv_heads = k_tensor.shape[2]
-        q_batch = q_tensor.shape[1]
-        k_batch = k_tensor.shape[1]
-        assert q_batch == k_batch
-
-        q_range, k_range = qk_fused_core_ranges(q_batch)
-        q_core_grid = ttnn.CoreRangeSet({q_range})
-        k_core_grid = ttnn.CoreRangeSet({k_range})
-
-        q_mem_config = ttnn.create_sharded_memory_config(
-            shape=(nearest_32(n_q_heads), self.head_dim),
-            core_grid=q_core_grid,
-            strategy=ttnn.ShardStrategy.HEIGHT,
-            orientation=ttnn.ShardOrientation.ROW_MAJOR,
-            use_height_and_width_as_shard_shape=True,
-        )
-        k_mem_config = ttnn.create_sharded_memory_config(
-            shape=(nearest_32(n_kv_heads), self.head_dim),
-            core_grid=k_core_grid,
-            strategy=ttnn.ShardStrategy.HEIGHT,
-            orientation=ttnn.ShardOrientation.ROW_MAJOR,
-            use_height_and_width_as_shard_shape=True,
-        )
+        q_mem_config, k_mem_config = self.qk_fused_memory_configs(q_tensor, k_tensor)
         q_tensor = ttnn.to_memory_config(q_tensor, q_mem_config)
         k_tensor = ttnn.to_memory_config(k_tensor, k_mem_config)
         return q_tensor, k_tensor
@@ -956,8 +966,18 @@ class Attention(LightweightModule):
             memory_config=self.args.get_attn_create_head_output_mem_config(Mode.DECODE, self.prefetcher),
         )
         norm_config = self.args.get_norm_config("attn", Mode.DECODE, None)
-        q_heads_pre_rot_1BQD = self.q_norm(q_heads_pre_rot_1BQD, mode=Mode.DECODE, norm_config=norm_config)
-        k_heads_pre_rot_1BKD = self.k_norm(k_heads_pre_rot_1BKD, mode=Mode.DECODE, norm_config=norm_config)
+        # The norms' output reshard lands Q and K where the fused rope reads them
+        q_mc, k_mc = (
+            self.qk_fused_memory_configs(q_heads_pre_rot_1BQD, k_heads_pre_rot_1BKD)
+            if self.use_qk_fused and self.args.decode_direct_layouts
+            else (None, None)
+        )
+        q_heads_pre_rot_1BQD = self.q_norm(
+            q_heads_pre_rot_1BQD, mode=Mode.DECODE, norm_config=norm_config, out_mem_cfg=q_mc
+        )
+        k_heads_pre_rot_1BKD = self.k_norm(
+            k_heads_pre_rot_1BKD, mode=Mode.DECODE, norm_config=norm_config, out_mem_cfg=k_mc
+        )
         ttnn.deallocate(xqkv_fused)
 
         # Q, K Rotary Embeddings

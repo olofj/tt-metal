@@ -3284,7 +3284,8 @@ class ModelArgs:
     @property
     def decode_direct_layouts(self):
         """Batch-1 decode on one device without prefetcher: create-heads reads the width-sharded QKV matmul
-        output directly instead of an interleaved copy of it."""
+        output directly instead of an interleaved copy of it, and the Q/K norms write their output straight
+        into the layout the fused rope reads."""
         return (
             self.base_model_name in DECODE_DIRECT_LAYOUT_MODELS
             and self.max_batch_size == 1
