@@ -1395,7 +1395,9 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     const uint32_t fp32_tile_bytes = tt::tile_size(tt::DataFormat::Float32);
     const uint32_t l1_budget_bytes =
         device->l1_size_per_core() - device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
-    const bool use_streaming_compute = can_use_streaming_compute(fp32_dest_acc_en);
+    // Opt-in: streaming compute with fp32 dest and fp32 intermediates (see SDPAProgramConfig::fp32_dest_streaming).
+    const bool fp32_streaming = fp32_dest_acc_en && program_config.has_value() && program_config->fp32_dest_streaming;
+    const bool use_streaming_compute = can_use_streaming_compute(fp32_dest_acc_en) || fp32_streaming;
 
     const bool has_sliding_window = sliding_window_size.value_or(0) != 0;
     // A user-provided dense mask on the streaming path takes its own per-chunk apply
@@ -1731,6 +1733,9 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
         // bf16 max CBs, and ring-joint kernels have no kernel-config-buffer room for the SFPU row max.
         defines_map["SDPA_EXACT_FP32_ROW_MAX"] = "1";
     }
+    if (fp32_streaming) {
+        defines_map["SDPA_FP32_STREAMING"] = "1";
+    }
     if (program_config.has_value() && program_config->min_blocked_pack_tiles.has_value()) {
         defines_map["SDPA_MIN_BLOCKED_PACK_TILES"] = std::to_string(*program_config->min_blocked_pack_tiles);
     }
@@ -1755,8 +1760,9 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     tt::DataFormat out_df = tt::tt_metal::datatype_to_dataformat_converter(output_tensor.dtype());
     tt::DataFormat scalar_df =
         (input_tensor_q.dtype() == DataType::FLOAT32) ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
-    tt::DataFormat im_df =
-        tt::DataFormat::Float16_b;  // Keep most intermediates in bf16 to save L1; opt-in fp32 per-CB below.
+    // Keep most intermediates in bf16 to save L1; opt-in fp32 per-CB below. The fp32 streaming path keeps all of
+    // them in fp32 (scores, running max and sum, output accumulator).
+    tt::DataFormat im_df = fp32_streaming ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
     tt::DataFormat stats_df = im_df;
     // The row max must keep the fp32 scores' peak exactly, or (score - max) * scale overflows exp.
     tt::DataFormat max_df = fp32_dest_intermediate_dataformat(fp32_dest_acc_en);

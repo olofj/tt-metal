@@ -37,6 +37,10 @@ struct SDPAProgramConfig {
     // the reader's, so K and V stream over both NoCs. Moves data only: the output is bit-identical. The op refuses
     // it where it does not apply (mcast K, K reused as V, sharded page table, spec decode, several heads per core).
     bool split_kv_reads = false;
+    // sdpa prefill only (opt-in, default off): with fp32_dest_acc_en, run the streaming compute kernel instead of
+    // the legacy one, keeping fp32 accumulation and fp32 intermediates (scores, running max and sum, output). The
+    // math order differs from the legacy kernel, so the output is not bit-identical to it. Ignored without fp32 dest.
+    bool fp32_dest_streaming = false;
 };
 
 // Paired geometry for an HMA-shared paged K/V cache (chunked prefill SDPA and

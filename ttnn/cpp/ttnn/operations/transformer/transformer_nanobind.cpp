@@ -39,6 +39,7 @@ void py_module(nb::module_& mod) {
                 std::optional<tt::tt_metal::MathFidelity>,
                 bool,
                 std::optional<uint32_t>,
+                bool,
                 bool>(),
             nb::kw_only(),
             nb::arg("compute_with_storage_grid_size"),
@@ -51,7 +52,8 @@ void py_module(nb::module_& mod) {
             nb::arg("matmul_math_fidelity") = nb::none(),
             nb::arg("segmented_accumulation") = false,
             nb::arg("min_blocked_pack_tiles") = nb::none(),
-            nb::arg("split_kv_reads") = false)
+            nb::arg("split_kv_reads") = false,
+            nb::arg("fp32_dest_streaming") = false)
         .def_rw("compute_with_storage_grid_size", &SDPAProgramConfig::compute_with_storage_grid_size)
         .def_rw("sub_core_grids", &SDPAProgramConfig::sub_core_grids)
         .def_rw("q_chunk_size", &SDPAProgramConfig::q_chunk_size)
@@ -63,11 +65,13 @@ void py_module(nb::module_& mod) {
         .def_rw("segmented_accumulation", &SDPAProgramConfig::segmented_accumulation)
         .def_rw("min_blocked_pack_tiles", &SDPAProgramConfig::min_blocked_pack_tiles)
         .def_rw("split_kv_reads", &SDPAProgramConfig::split_kv_reads)
+        .def_rw("fp32_dest_streaming", &SDPAProgramConfig::fp32_dest_streaming)
         .def("__repr__", [](const SDPAProgramConfig& config) {
             return fmt::format(
                 "SDPAProgramConfig(compute_with_storage_grid_size={}, sub_core_grids={}, q_chunk_size={}, "
                 "k_chunk_size={}, exp_approx_mode={}, max_cores_per_head_batch={}, k_splits={}, "
-                "matmul_math_fidelity={}, segmented_accumulation={}, min_blocked_pack_tiles={}, split_kv_reads={})",
+                "matmul_math_fidelity={}, segmented_accumulation={}, min_blocked_pack_tiles={}, split_kv_reads={}, "
+                "fp32_dest_streaming={})",
                 config.compute_with_storage_grid_size,
                 config.sub_core_grids,
                 config.q_chunk_size,
@@ -78,7 +82,8 @@ void py_module(nb::module_& mod) {
                 config.matmul_math_fidelity,
                 config.segmented_accumulation,
                 config.min_blocked_pack_tiles,
-                config.split_kv_reads);
+                config.split_kv_reads,
+                config.fp32_dest_streaming);
         });
 
     nb::class_<PagedCacheGeometryOverride>(mod, "PagedCacheGeometryOverride")

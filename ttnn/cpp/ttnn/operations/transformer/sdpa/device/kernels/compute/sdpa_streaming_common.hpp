@@ -149,9 +149,39 @@ ALWI void cb_push_back_hold_wr_ptr(uint32_t cb_id, uint32_t num_tiles) {
 // Sentinel for "no CB" — beyond the valid 0-31 range.
 constexpr uint32_t INVALID_CB = 32;
 
+// fp32 streaming path: pack the output accumulator rounded to a 10-bit mantissa (tf32, round to nearest), so the
+// next K chunk's FPU read of it, which truncates fp32 to tf32, loses nothing and the rounding carries no bias.
+ALWI void sdpa_fp32s_round_out([[maybe_unused]] bool on) {
+#ifdef SDPA_FP32_STREAMING
+    PACK((TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK)));
+    PACK((cfg_reg_rmw_tensix<
+          PCK_DEST_RD_CTRL_Round_10b_mant_ADDR32,
+          PCK_DEST_RD_CTRL_Round_10b_mant_SHAMT,
+          PCK_DEST_RD_CTRL_Round_10b_mant_MASK>(on ? 1 : 0)));
+#endif
+}
+// fp32 streaming path: its intermediates are fp32 next to bf16 Q/K/V, masks and identities, so every op that
+// moves between them sets the formats it reads and packs; the bf16 path shares one format and needs none.
+ALWI void sdpa_fp32s_pack_cfg([[maybe_unused]] uint32_t cb) {
+#ifdef SDPA_FP32_STREAMING
+    pack_reconfig_data_format(cb);
+#endif
+}
+ALWI void sdpa_fp32s_unpack_cfg([[maybe_unused]] uint32_t srca_cb, [[maybe_unused]] uint32_t srcb_cb) {
+#ifdef SDPA_FP32_STREAMING
+    reconfig_data_format(srca_cb, srcb_cb);
+#endif
+}
+
 template <uint32_t old_cb, uint32_t new_cb>
 ALWI void sdpa_maybe_pack_reconfig_data_format() {
 #ifdef TRISC_PACK
+#ifdef SDPA_FP32_STREAMING
+    // fp32 intermediates next to bf16 inputs: the old-CB bookkeeping assumes one intermediate format, so set the
+    // new CB's format unconditionally.
+    pack_reconfig_data_format(new_cb);
+    return;
+#endif
     if constexpr (pack_dst_format[old_cb] != pack_dst_format[new_cb]) {
         pack_reconfig_data_format(old_cb, new_cb);
     }
@@ -173,6 +203,10 @@ constexpr bool sdpa_unpack_format_changed() {
 template <uint32_t srca_old_cb, uint32_t srca_new_cb, uint32_t srcb_old_cb, uint32_t srcb_new_cb>
 ALWI void sdpa_maybe_reconfig_data_format() {
 #if defined(TRISC_UNPACK) || defined(TRISC_MATH)
+#ifdef SDPA_FP32_STREAMING
+    reconfig_data_format(srca_new_cb, srcb_new_cb);
+    return;
+#endif
     if constexpr (
         sdpa_unpack_format_changed<srca_old_cb, srca_new_cb>() ||
         sdpa_unpack_format_changed<srcb_old_cb, srcb_new_cb>()) {
@@ -311,6 +345,8 @@ void salad_correct_fused(
     const uint32_t sum_row_base = sum_q_subblock * tiles_per_row;
     const uint32_t write_row_base = write_q_subblock * tiles_per_row;
 
+    sdpa_fp32s_unpack_cfg(out_in_cb, bcast_cb);
+    sdpa_fp32s_pack_cfg(out_out_cb);
     mul_bcast_cols_init(out_in_cb, bcast_cb);
 
     CircularBuffer(out_in_cb).wait_front((ob_q_subblock + 1) * tiles_per_row * tiles_per_column);
@@ -324,6 +360,7 @@ void salad_correct_fused(
         const bool is_last_out_batch = (col_base + cur_cols >= tiles_per_column);
         const bool fuse_sum_here = can_fuse_last && is_last_out_batch;
 
+        sdpa_fp32s_unpack_cfg(out_in_cb, bcast_cb);
         tile_regs_acquire();
         uint32_t dst_index = 0;
         for (uint32_t i = 0; i < tiles_per_row; i++) {
@@ -333,15 +370,18 @@ void salad_correct_fused(
             }
         }
         if (fuse_sum_here) {
+            sdpa_fp32s_unpack_cfg(sum_in_cb, bcast_cb);
             for (uint32_t i = 0; i < tiles_per_row; i++) {
                 mul_tiles_bcast_cols(sum_in_cb, bcast_cb, sum_row_base + i, ob_row_base + i, dst_index++);
             }
         }
         tile_regs_commit();
         tile_regs_wait();
+        sdpa_fp32s_pack_cfg(out_out_cb);
         pack_contiguous_rows(out_out_cb, write_row_base, tiles_per_row, tiles_per_column, col_base, cur_cols);
         dst_index = tiles_per_row * cur_cols;
         if (fuse_sum_here) {
+            sdpa_fp32s_pack_cfg(sum_out_cb);
             configure_single_tile_pack(sum_out_cb);
             for (uint32_t i = 0; i < tiles_per_row; i++) {
                 sdpa_pack_tile_ooo(dst_index++, sum_out_cb, write_row_base + i);
@@ -351,12 +391,14 @@ void salad_correct_fused(
     }
 
     if constexpr (!can_fuse_last) {
+        sdpa_fp32s_unpack_cfg(sum_in_cb, bcast_cb);
         tile_regs_acquire();
         for (uint32_t i = 0; i < tiles_per_row; i++) {
             mul_tiles_bcast_cols(sum_in_cb, bcast_cb, sum_row_base + i, ob_row_base + i, i);
         }
         tile_regs_commit();
         tile_regs_wait();
+        sdpa_fp32s_pack_cfg(sum_out_cb);
         configure_single_tile_pack(sum_out_cb);
         for (uint32_t i = 0; i < tiles_per_row; i++) {
             sdpa_pack_tile_ooo(i, sum_out_cb, write_row_base + i);
@@ -400,6 +442,8 @@ static inline void l1_acc_tile_run(
  */
 template <bool reconfig_dt>
 static inline void begin_mask_l1_accumulate(uint32_t cb_qkt_im, uint32_t cb_mask_in) {
+    sdpa_fp32s_pack_cfg(cb_qkt_im);
+    sdpa_fp32s_unpack_cfg(cb_mask_in, cb_mask_in);
     configure_single_tile_pack(cb_qkt_im);
     if constexpr (reconfig_dt) {
         reconfig_data_format_srca(cb_qkt_im, cb_mask_in);
@@ -506,6 +550,7 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
         {
             MaybeDeviceZoneScopedN(profiling_enabled, "NORM_MUL_BCAST");
             constexpr uint32_t batch = (head_dim_t_ < dst_size) ? head_dim_t_ : dst_size;
+            sdpa_fp32s_unpack_cfg(cur_out_cb, scratch_cb);
             mul_bcast_cols_init(cur_out_cb, scratch_cb);
             // Pack output to normalized_out_cb; old/new skips when it has the same format as scratch.
             sdpa_maybe_pack_reconfig_data_format<scratch_cb, normalized_out_cb>();
