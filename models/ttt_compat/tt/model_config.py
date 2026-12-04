@@ -72,6 +72,10 @@ BF16_LM_HEAD_MODELS = {"prelude-base": "bf16"}
 # ModelArgs.get_padded_prefill_len
 TIGHT_PREFILL_PAD_MODELS = {"prelude-base"}
 
+# Models whose batch-1 SDPA decode runs its 64 cores row-major over the whole grid; see
+# ModelArgs.get_attn_sdpa_decode_program_config
+SDPA_DECODE_ROW_MAJOR_MODELS = {"prelude-base"}
+
 # Models whose decode matmul groups default to the multi-core DRAM-sharded pipeline; see
 # ModelArgs.dram_sharded_multicore_groups
 DRAM_SHARDED_MULTICORE_MODELS = {"prelude-base": frozenset({"ff1_3", "ff2", "wqkv", "wo", "lm_head"})}
@@ -1813,6 +1817,17 @@ class ModelArgs:
                         ttnn.CoreRange(ttnn.CoreCoord(0, 4), ttnn.CoreCoord(grid.x - 1, grid.y - 1)),
                     ]
                 ),
+                exp_approx_mode=False,
+                q_chunk_size=q_chunk,
+                k_chunk_size=k_chunk,
+            )
+        if self.base_model_name in SDPA_DECODE_ROW_MAJOR_MODELS and grid is not None and self.max_batch_size == 1:
+            # Same 64 cores and the same cores per KV head as the (8, 8) default, so the same reduction and
+            # bit-identical output, but placed row-major over the whole worker grid. Prelude 9B exact on a
+            # P100: decode 57.7 -> 56.1 ms at 32K and 72.6 -> 69.6 ms at 64K, the same at 4K.
+            return ttnn.SDPAProgramConfig(
+                compute_with_storage_grid_size=(8, 8),
+                sub_core_grids=ttnn.num_cores_to_corerangeset(64, grid, row_wise=True),
                 exp_approx_mode=False,
                 q_chunk_size=q_chunk,
                 k_chunk_size=k_chunk,
