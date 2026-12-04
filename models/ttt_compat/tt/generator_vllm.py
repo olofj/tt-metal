@@ -789,6 +789,63 @@ class LlamaForCausalLM(Generator):
         return allocate_vllm_kv_cache(*args, **kwargs, dp_model=self.model, tt_cache_path=self.cache_path)
 
 
+def inverse_cdf_sample(logits: torch.Tensor, u: torch.Tensor, block: int = 1024) -> torch.Tensor:
+    """One token per row of `logits` [B, V] from softmax(logits), by inverse CDF with uniforms `u` [B] (float64).
+
+    Same odds as softmax sampling: p = exp(x - max) in fp32 (as vLLM's softmax), cumulated in float64.
+    Two levels: block sums pick the block, a float64 cumsum inside it picks the token, so only one block
+    is cumulated. Zero-probability columns (-inf logits) are never drawn."""
+    B, n = logits.shape
+    p = (logits.float() - logits.float().amax(dim=-1, keepdim=True)).exp_()
+    pad = (-n) % block
+    pb = torch.nn.functional.pad(p, (0, pad)).view(B, -1, block)
+    cs = pb.sum(dim=-1, dtype=torch.float64).cumsum(dim=-1)
+    t = u.to(torch.float64) * cs[:, -1]
+    out = torch.empty(B, dtype=torch.long)
+    for r in range(B):
+        b = int(torch.searchsorted(cs[r], t[r : r + 1], right=True))
+        i = n
+        if b < cs.shape[1]:
+            rem = t[r] - (cs[r, b - 1] if b else 0.0)
+            i = b * block + int(torch.searchsorted(pb[r, b].cumsum(0, dtype=torch.float64), rem.view(1), right=True))
+        if i >= n or p[r, i] == 0:  # rounding at a block edge: cumulate the whole row instead
+            c = p[r].cumsum(0, dtype=torch.float64)
+            i = min(int(torch.searchsorted(c, (u[r].to(torch.float64) * c[-1]).view(1), right=True)), n - 1)
+            while p[r, i] == 0:  # u * total rounded up to the total: last token with nonzero odds
+                i -= 1
+        out[r] = i
+    return out
+
+
+def install_inverse_cdf_sampler():
+    """Sample unseeded full-vocab temperature rows on the host by inverse CDF (~1 ms per 262K row here) instead of
+    vLLM's exponential-noise argmax (~5 ms). Same odds per token; which token a given random state gives differs
+    from stock vLLM. Seeded rows, top-k / top-p, processed logprobs modes and non-CPU logits keep vLLM's path,
+    so seeded outputs are unchanged. Patches vLLM's TopKTopPSampler.forward_native in this process only; the TT
+    plugin's host sampler reaches it for unseeded rows. Off with PRELUDE_ICDF_SAMPLER=0."""
+    from vllm.v1.sample.ops.topk_topp_sampler import TopKTopPSampler
+
+    stock = TopKTopPSampler.forward_native
+    if getattr(stock, "inverse_cdf", False):
+        return
+
+    def forward_native(self, logits, generators, k, p):
+        if (
+            generators
+            or k is not None
+            or p is not None
+            or self.logprobs_mode in ("processed_logits", "processed_logprobs")
+            or logits.device.type != "cpu"
+            or logits.dim() != 2
+        ):
+            return stock(self, logits, generators, k, p)
+        return inverse_cdf_sample(logits, torch.rand(logits.shape[0], dtype=torch.float64)), None
+
+    forward_native.inverse_cdf = True
+    TopKTopPSampler.forward_native = forward_native
+    logger.info("Host sampling: unseeded full-vocab rows by inverse CDF (PRELUDE_ICDF_SAMPLER=0 turns it off)")
+
+
 class QwenForCausalLM(Generator):
     decode_input_update_contract = 1
 
@@ -886,6 +943,8 @@ class QwenForCausalLM(Generator):
             dtype=ttnn.bfloat8_b,
             optimizations=precision,
         )
+        if "prelude-base" in hf_config._name_or_path and os.getenv("PRELUDE_ICDF_SAMPLER", "1") != "0":
+            install_inverse_cdf_sampler()
         return cls(tt_model, model_args, mesh_device)
 
     @property
