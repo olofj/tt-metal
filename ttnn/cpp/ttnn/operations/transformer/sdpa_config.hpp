@@ -33,6 +33,10 @@ struct SDPAProgramConfig {
     // narrowest pack, in tiles, that goes out as one block rather than tile by tile. Unset keeps the architecture
     // default, 8 on Wormhole and 2 on Blackhole.
     std::optional<uint32_t> min_blocked_pack_tiles;
+    // Paged SDPA decode only (opt-in, default off): read V on the writer's data-movement core and NoC instead of
+    // the reader's, so K and V stream over both NoCs. Moves data only: the output is bit-identical. The op refuses
+    // it where it does not apply (mcast K, K reused as V, sharded page table, spec decode, several heads per core).
+    bool split_kv_reads = false;
 };
 
 // Paired geometry for an HMA-shared paged K/V cache (chunked prefill SDPA and

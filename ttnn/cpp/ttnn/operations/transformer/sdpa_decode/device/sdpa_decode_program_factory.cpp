@@ -875,6 +875,18 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
     };
     tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(writer_compile_time_args_common);
 
+    // Opt-in (SDPAProgramConfig::split_kv_reads): the writer reads V on its own core and NoC while the reader
+    // reads K. Only the paged, single-head-per-core, non-mcast path with a separate V tensor and a DRAM page table.
+    const bool split_kv_reads = program_config.has_value() && program_config->split_kv_reads;
+    if (split_kv_reads) {
+        TT_FATAL(
+            is_paged_attention && !is_page_table_sharded && reuse_k == 0 && !use_col_major_group_indexing &&
+                !spec_multi_pos && num_heads_per_core == 1 && q_heads_parallel_factor == 1 && !has_block_padding,
+            "split_kv_reads needs paged attention with a DRAM page table, a separate V tensor, no K multicast, no "
+            "spec decode, one KV head per core and block_size >= 32");
+        tt_metal::TensorAccessorArgs(input_tensor_v.buffer()).append_to(writer_compile_time_args_common);
+    }
+
     std::vector<uint32_t> compute_compile_time_args_common = {
         St,
         DHt,
@@ -952,6 +964,14 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
     writer_desc.compile_time_args = std::move(writer_compile_time_args_common);
     writer_desc.config = WriterConfigDescriptor{};
 
+    if (split_kv_reads) {
+        // Defines (not compile-time args) so the default kernels build exactly as before.
+        reader_desc.defines = {{"SPLIT_KV_READS", "1"}};
+        writer_desc.defines = {
+            {"SPLIT_KV_READS", "1"},
+            {"SPLIT_KV_BLOCK_SIZE_T", std::to_string(page_block_size_t)},
+            {"SPLIT_KV_CAPACITY_T", std::to_string(capacity_t)}};
+    }
     if (spec_packed) {
         // Defines (not compile-time args) so the unpacked kernels build exactly as before.
         const KernelDescriptor::Defines pack_defines = {
@@ -1113,6 +1133,9 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
         writer_rt_args.append(reduce_core_physical_ys);
         writer_rt_args.append(output_core_physical_xs);
         writer_rt_args.append(output_core_physical_ys);
+        if (split_kv_reads) {
+            writer_rt_args.push_back(v_buffer);  // last arg: the writer reads V
+        }
 
         // compute runtime args
         KernelDescriptor::RTArgList compute_rt_args;

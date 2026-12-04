@@ -262,6 +262,48 @@ void kernel_main() {
         generate_mask<cb_mask_in, PNHt>(k_num_chunks, Sk_chunk_t_dynamic, cur_pos);
     }
 
+#ifdef SPLIT_KV_READS
+    {
+        // split_kv_reads: this core's V chunks, read here on the writer's NoC while the reader reads K on its own.
+        // Same tiles, same order and the same CB as the reader would produce them, so compute sees identical data.
+        constexpr auto v_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
+        constexpr uint32_t v_addr_arg =
+            6 + 3 + MAX_TREE_REDUCTION_ROUNDS + 2 * num_cores_per_head + 2 * num_reducer_cores + 2 * num_output_cores;
+        constexpr uint32_t cb_v_in = tt::CBIndex::c_2;
+        constexpr uint32_t cb_id_page_table = tt::CBIndex::c_9;
+        constexpr uint32_t v_tile_bytes = get_tile_size(cb_v_in);
+        constexpr uint32_t v_barrier_threshold = get_barrier_read_threshold<v_tile_bytes, num_cores>();
+        const auto v_reader = TensorAccessor(v_args, get_arg_val<uint32_t>(v_addr_arg));
+        // The reader loads this batch's page table row into its CB and never pops it.
+        CircularBuffer cb_page_table(cb_id_page_table);
+        cb_page_table.wait_front(1);
+        auto* page_table_ptr_u32 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_page_table.get_read_ptr());
+        const uint32_t v_chunk_tiles = Sk_chunk_t_dynamic * vDHt;
+        uint32_t v_barrier_count = 0;
+        const uint32_t cur_head = cur_head_group;  // one KV head per core (checked by the op)
+        for (uint32_t k_chunk = k_chunk_start; k_chunk < k_chunk_end; ++k_chunk) {
+            read_v<
+                cb_v_in,
+                vDHt,
+                num_kv_heads,
+                SPLIT_KV_BLOCK_SIZE_T,
+                v_tile_bytes,
+                v_barrier_threshold,
+                false,
+                false,
+                SPLIT_KV_CAPACITY_T>(
+                v_chunk_tiles,
+                cur_head,
+                Sk_chunk_t_dynamic,
+                k_chunk * Sk_chunk_t_dynamic,
+                v_reader,
+                nullptr,
+                page_table_ptr_u32,
+                v_barrier_count);
+        }
+    }
+#endif
+
     // *** Tree Reduction Logic ***
     // Each core participates in tree reduction by:
     // 1. Computing its local attention (done in compute kernel)
