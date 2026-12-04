@@ -929,7 +929,9 @@ class Attention(LightweightModule):
             )
         else:
             # bfloat16 is required by nlp_create_qkv_heads_decode
-            if self.prefetcher is None:
+            if self.prefetcher is None and not (
+                self.args.decode_direct_layouts and xqkv_fused_sharded.dtype == ttnn.bfloat16
+            ):
                 xqkv_fused = ttnn.sharded_to_interleaved(xqkv_fused_sharded, ttnn.L1_MEMORY_CONFIG, ttnn.bfloat16)
                 ttnn.deallocate(xqkv_fused_sharded)
             else:

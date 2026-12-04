@@ -81,6 +81,10 @@ SDPA_DECODE_ROW_MAJOR_MODELS = {"prelude-base"}
 # ModelArgs.dram_sharded_multicore_groups
 DRAM_SHARDED_MULTICORE_MODELS = {"prelude-base": frozenset({"ff1_3", "ff2", "wqkv", "wo", "lm_head"})}
 
+# Models whose decode ops write the layout the next op reads, so the reshards between them drop (data movement
+# only, bit-identical); see ModelArgs.decode_direct_layouts
+DECODE_DIRECT_LAYOUT_MODELS = {"prelude-base"}
+
 # Repository root used to resolve bundled model parameter directories. Prefers
 # TT_METAL_RUNTIME_ROOT (the runtime-root convention set by tt-run / honored by
 # tt_metal/llrt/rtoptions.cpp), falling back to the traditional TT_METAL_HOME.
@@ -3276,6 +3280,17 @@ class ModelArgs:
         if self.base_model_name in TIGHT_PREFILL_PAD_MODELS and 2048 < seq_len <= self.max_prefill_chunk_size:
             return -(-seq_len // 2048) * 2048
         return get_padded_prefill_len(seq_len)
+
+    @property
+    def decode_direct_layouts(self):
+        """Batch-1 decode on one device without prefetcher: create-heads reads the width-sharded QKV matmul
+        output directly instead of an interleaved copy of it."""
+        return (
+            self.base_model_name in DECODE_DIRECT_LAYOUT_MODELS
+            and self.max_batch_size == 1
+            and self.num_devices == 1
+            and self.prefetcher is None
+        )
 
     @property
     def dram_sharded_multicore_groups(self):
